@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Force UTF-8 so latexdiff output decoding never depends on the container
 # locale (prevents UnicodeDecodeError on non-ASCII academic text).
