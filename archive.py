@@ -79,8 +79,8 @@ def extract_zip_bytes(blob):
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(blob))
-    except (zipfile.BadZipFile, ValueError, OSError, EOFError) as e:
-        raise ArchiveError(f"corrupt zip: {e}", "zip_corrupt")
+    except (zipfile.BadZipFile, ValueError, OSError, EOFError):
+        raise ArchiveError("the zip file is damaged or incomplete", "zip_corrupt") from None
 
     # No testzip(): it decompresses every entry, figures included, so a small
     # zip with a huge "figure" cost seconds of CPU. Each entry we keep is
@@ -150,8 +150,9 @@ def extract_zip_bytes(blob):
             with zf.open(zi, "r") as fh:
                 data = fh.read(MAX_FILE_BYTES + 1)
         except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError,
-                NotImplementedError, ValueError) as e:
-            raise ArchiveError(f"could not read {zi.filename!r}: {e}", "zip_corrupt")
+                NotImplementedError, ValueError):
+            raise ArchiveError(f"could not read {zi.filename!r}: the zip is damaged or uses "
+                               "a compression method this server does not support", "zip_corrupt") from None
         if len(data) > MAX_FILE_BYTES:
             raise ArchiveError(f"{zi.filename!r} decompressed size exceeds "
                                f"{MAX_FILE_BYTES // 1024}KB (post-read)", "file_too_large")

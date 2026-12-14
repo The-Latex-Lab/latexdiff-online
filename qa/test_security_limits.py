@@ -144,6 +144,71 @@ for name, body in {
     r = client.post("/api/diff", json=body, environ_base={"REMOTE_ADDR": "10.0.9.%d" % len(name)})
     ok(name, r.status_code == 400, r.status_code)
 
+print("Crafted text is checked in linear time (each step under 2 s on 490 KB)")
+import multifile as _mf
+_CRAFTED = {
+    "\\catcode\\ + spaces": "\\catcode\\" + " " * 490000,
+    "\\openin + spaces": "\\openin" + " " * 490000,
+    "\\openin + digits": "\\openin" + "1" * 490000,
+    "\\input + spaces": "\\input" + " " * 490000,
+    "\\input{ repeated": "\\input{" * 70000,
+    "\\input[ repeated": "\\input[" * 70000,
+    "\\import{ repeated": "\\import{" * 61000,
+    "\\documentclass[ repeated": "\\documentclass[" * 32000,
+    "\\begin{document} repeated": "\\begin{document}" * 30000,
+    "\\begin{document} on 30,000 lines": "\\begin{document}\n" * 29000,
+    "% then \\end{document} on 30,000 lines": "%\\end{document}\n" * 27000,
+    "begin{document} in latexdiff output": "begin{document}" * 32000,
+}
+def _steps(t):
+    def scan():
+        try:
+            _mf._scan_content_paths(t)
+        except _mf.MultiFileError:
+            pass
+    return {"scan": scan,
+            "walk": lambda: _mf.files_latexdiff_reads({"main.tex": t}, "main.tex"),
+            "rank": lambda: _mf.rank_main_candidates({"main.tex": t}),
+            "document check": lambda: app_module.document_env_problem(t),
+            "error reading": lambda: app_module.explain_latexdiff_error(t),
+            "class": lambda: app_module._DOC_CLASS.search(t)}
+for name, text in _CRAFTED.items():
+    slowest = 0.0
+    for step, fn in _steps(text).items():
+        t0 = time.time(); fn(); slowest = max(slowest, time.time() - t0)
+    ok(name, slowest < 2, f"{slowest:.2f} s")
+try:
+    _mf._scan_content_paths("\\input[" + "x" * 5000 + "]{../secret}")
+    ok("an over-long option list is refused, not skipped", False)
+except _mf.MultiFileError as e:
+    ok("an over-long option list is refused, not skipped", "too long" in str(e), str(e))
+try:
+    _mf._scan_content_paths("\\input{" + "../" * 2000)
+    ok("an unclosed argument is refused", False)
+except _mf.MultiFileError as e:
+    ok("an unclosed argument is refused", "not closed" in str(e), str(e))
+def _reference_positions(tex, word):
+    live, commented, start = [], [], 0
+    while (i := tex.find(word, start)) >= 0:
+        line_start = tex.rfind("\n", 0, i) + 1
+        (commented if "%" in tex[line_start:i] else live).append(i)
+        start = i + 1
+    return live, commented
+import random as _random
+_r, _bits, _same = _random.Random(5), ["\\begin{document}", "\\end{document}", "%", "\n", "x", " ", "\\%"], True
+for _ in range(20000):
+    t = "".join(_r.choice(_bits) for _ in range(_r.randint(1, 12)))
+    for w in ("\\begin{document}", "\\end{document}"):
+        if app_module._doc_env_positions(t, w) != _reference_positions(t, w):
+            _same = False
+ok("comment detection matches the simple version on 20,000 random texts", _same)
+for t, want in [("\\input{sec}", {"main.tex", "sec.tex"}), ("\\input sec", {"main.tex", "sec.tex"}),
+                ("\\import{dir/}{chap}", {"main.tex", "dir/chap.tex"}), ("\\subimport*{dir/}{chap}", {"main.tex", "dir/chap.tex"}),
+                ("\\include[x]{sec}", {"main.tex", "sec.tex"}), ("\\inputx{sec}", {"main.tex"}),
+                ("\\includegraphics{sec}", {"main.tex"})]:
+    got = _mf.files_latexdiff_reads({"main.tex": t, "sec.tex": "", "dir/chap.tex": ""}, "main.tex")
+    ok(f"files read for {t}", got == want, sorted(got))
+
 print("Zip handling")
 bomb = mkzip({"main.tex": DOC % "a", "fig.png": b"\0" * (512 * 1024 * 1024)})
 t0 = time.time()

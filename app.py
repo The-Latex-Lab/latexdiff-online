@@ -196,12 +196,16 @@ _LATEXDIFF_ERRORS = (
      "These two versions need more memory to compare than the server allows. "
      "Try comparing a smaller part, such as one chapter or section at a time."),
     ("document_env_unpaired",
-     re.compile(r"(?:begin|end)\\*\{document\\*\}.*(?:not in the correct order|"
+     re.compile(r"(?:begin|end)\\*\{document\\*\}[^\n]{0,300}?(?:not in the correct order|"
                 r"not present as a pair|present but not)"),
      "One of the texts has \\begin{document} without \\end{document}, or the "
      "other way round. Paste each file complete, from \\documentclass to "
      "\\end{document}."),
 )
+
+
+# Bounded, so "\\documentclass[" repeated cannot make each match run to the end.
+_DOC_CLASS = re.compile(r"\\documentclass(?:\[[^\]]{0,2048}+\])?\{([^}]{1,256}+)\}")
 
 
 # latexdiff's own rule (1.3.2, splitdoc): the first \begin{document} on a line
@@ -216,12 +220,19 @@ _DOC_END = "\\end{document}"
 def _doc_env_positions(tex, word):
     """Positions of `word`, split into (uncommented, commented)."""
     live, commented, start = [], [], 0
+    # Each line is scanned once, however many times `word` appears on it.
+    line_end, percent = -1, -1
     while True:
         i = tex.find(word, start)
         if i < 0:
             return live, commented
-        line_start = tex.rfind("\n", 0, i) + 1
-        (commented if "%" in tex[line_start:i] else live).append(i)
+        if i > line_end:
+            line_start = tex.rfind("\n", max(line_end, 0), i) + 1
+            line_end = tex.find("\n", i)
+            if line_end < 0:
+                line_end = len(tex)
+            percent = tex.find("%", line_start, line_end)
+        (commented if 0 <= percent < i else live).append(i)
         start = i + 1
 
 
@@ -356,7 +367,7 @@ def diff():
         opts[key] = value
 
     # document class, logged so failures can be grouped by template
-    m = re.search(r"\\documentclass(?:\[[^\]]*\])?\{([^}]+)\}", old_tex)
+    m = _DOC_CLASS.search(old_tex)
     doc_class = m.group(1) if m else "unknown"
 
     problems = [(name, p) for name, p in (("original", document_env_problem(old_tex)),

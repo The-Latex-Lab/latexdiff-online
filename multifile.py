@@ -50,35 +50,47 @@ MAX_PATH_LEN = 255
 # Starred forms are covered (latexdiff reads \verbatiminput*{path} without
 # adding .tex). \import{dir}{file}, \inputfrom, \includefrom and their sub-
 # forms take the directory first, so both of their arguments are checked.
-_BRACED_INCLUDE = re.compile(
-    r"\\(?:input|include|subfile|subfileinclude|"
-    r"includestandalone|includegraphics|bibliography|addbibresource|"
-    r"lstinputlisting|verbatiminput|InputIfFileExists)\b\s*\*?\s*"
-    r"(?:\[[^\]]*\])?\s*\{([^}]*)\}"
+#
+# Commands are found with one regex and their arguments read left to right
+# (_include_args), never by a pattern that can backtrack: crafted text such as
+# "\\input[" repeated, or a command followed by long runs of spaces, made the
+# old patterns take minutes. The patterns below use possessive quantifiers
+# (Python 3.11+) for the same reason.
+_ONE_ARG_COMMANDS = {
+    "input", "include", "subfile", "subfileinclude", "includestandalone",
+    "includegraphics", "bibliography", "addbibresource", "lstinputlisting",
+    "verbatiminput", "InputIfFileExists",
+}
+_TWO_ARG_COMMANDS = {
+    "import", "subimport", "inputfrom", "subinputfrom", "includefrom", "subincludefrom",
+}
+_INCLUDE_COMMAND = re.compile(
+    r"\\(" + "|".join(sorted(_ONE_ARG_COMMANDS | _TWO_ARG_COMMANDS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
 )
-_TWO_ARG_INCLUDE = re.compile(
-    r"\\(?:sub)?(?:import|inputfrom|includefrom)\b\s*\*?\s*"
-    r"\{([^}]*)\}(?:\s*\{([^}]*)\})?"
-)
+# Longest option list or file argument read; longer or unclosed is refused.
+MAX_ARG_CHARS = 4096
+_SPACES = re.compile(r"\s*+")
+_BARE_NAME = re.compile(r"[^\s\\{}%]++")
 # No-brace `\input foo.tex` (TeX accepts this form -- regex stops at whitespace
 # or backslash to avoid swallowing the next macro). Brace-only directives like
 # \include do NOT have a no-brace form.
 _NOBRACE_INPUT = re.compile(
-    r"\\input\s+([^\s\\{}%]+)"
+    r"\\input\s++([^\s\\{}%]++)"
 )
 # \openin / \read open file handles by stream number; subsequent \read can
 # slurp contents. The register slot can be either a digit (TeX-level) or a
 # control-sequence name (LaTeX `\newread`-allocated), so we accept either
 # between the keyword and the `=`.
 _OPENIN = re.compile(
-    r"\\openin\s*(?:\\[A-Za-z]+|\d+)?\s*=?\s*([^\s\\{}%]+)"
+    r"\\openin\s*+(?:\\[A-Za-z]++|\d++)?\s*+(?:=\s*+)?([^\s\\{}%]++)"
 )
 # \csname input\endcsname-style expansion. We do NOT try to evaluate the
 # expansion; we flag any \csname whose body trims to a known include macro
 # name as suspicious. False positives are acceptable -- attackers can use
 # benign filenames if they want to, but they cannot bypass the sandbox.
 _CSNAME_INCLUDE = re.compile(
-    r"\\csname\s*([A-Za-z]+)\s*\\endcsname"
+    r"\\csname\s*+([A-Za-z]++)\s*+\\endcsname"
 )
 _CSNAME_TARGETS = {
     "input", "include", "subfile", "subfileinclude",
@@ -89,7 +101,7 @@ _CSNAME_TARGETS = {
 # \catcode redefinition that targets `\\` (92) or `{` (123) / `}` (125), which
 # are the precursors to most catcode evasion tricks.
 _CATCODE_REDEFINE = re.compile(
-    r"\\catcode\s*`?\\?\\?[\\{}]\s*=?\s*\d+"
+    r"\\catcode\s*+`?\\?\\?[\\{}]\s*+(?:=\s*+)?\d"
 )
 
 
@@ -124,12 +136,44 @@ def is_skipped_file(name):
 
 # Directives latexdiff --flatten follows (plus the rarer input-like ones, to
 # err on the side of scanning). \import / \subimport take {dir}{file}.
-_FLATTEN_TARGET = re.compile(
-    r"\\(?:input|include|subfile|subfileinclude|includestandalone|"
-    r"InputIfFileExists|lstinputlisting|verbatiminput)\b\s*\*?\s*(?:\[[^\]]*\])?\s*"
-    r"(?:\{([^}]*)\}|([^\s\\{}%]+))"
-    r"|\\(?:sub)?(?:import|inputfrom|includefrom)\*?\s*\{([^}]*)\}\s*\{([^}]*)\}"
-)
+_FLATTEN_COMMANDS = (_ONE_ARG_COMMANDS - {"includegraphics", "bibliography", "addbibresource"}) \
+    | _TWO_ARG_COMMANDS
+
+
+def _include_args(text, strict, where=""):
+    """Yield (command, args, bare) for each include-like command in `text`.
+    `args` are the braced arguments; `bare` is a no-brace name (\\input foo).
+    Each command's options and arguments are read once, up to MAX_ARG_CHARS.
+    strict: refuse an option list or argument that is longer or never closed;
+    otherwise skip that command."""
+    for m in _INCLUDE_COMMAND.finditer(text):
+        command = m.group(1)
+        i = _SPACES.match(text, m.end()).end()
+        if text.startswith("*", i):
+            i = _SPACES.match(text, i + 1).end()
+        if text.startswith("[", i):
+            j = text.find("]", i + 1, i + 2 + MAX_ARG_CHARS)
+            if j < 0:
+                if strict:
+                    raise MultiFileError(f"\\{command} options too long or not closed{where}")
+                continue
+            i = _SPACES.match(text, j + 1).end()
+        args = []
+        for _ in range(2 if command in _TWO_ARG_COMMANDS else 1):
+            if not text.startswith("{", i):
+                break
+            j = text.find("}", i + 1, i + 2 + MAX_ARG_CHARS)
+            if j < 0:
+                if strict:
+                    raise MultiFileError(f"\\{command} argument too long or not closed{where}")
+                break
+            args.append(text[i + 1:j])
+            i = _SPACES.match(text, j + 1).end()
+        bare = None
+        if not args:
+            b = _BARE_NAME.match(text, i)
+            bare = b.group(0) if b else None
+        yield command, args, bare
 
 
 def files_latexdiff_reads(files, main):
@@ -146,11 +190,15 @@ def files_latexdiff_reads(files, main):
             continue
         seen.add(name)
         base_dir = posixpath.dirname(main)
-        for m in _FLATTEN_TARGET.finditer(files[name]):
-            if m.group(3) is not None:
-                targets = [posixpath.join(m.group(3).strip(), m.group(4).strip())]
+        for command, args, bare in _include_args(files[name], strict=False):
+            if command not in _FLATTEN_COMMANDS:
+                continue
+            if command in _TWO_ARG_COMMANDS:
+                if len(args) < 2:
+                    continue
+                targets = [posixpath.join(args[0].strip(), args[1].strip())]
             else:
-                targets = [t.strip() for t in (m.group(1) or m.group(2) or "").split(",")]
+                targets = [t.strip() for t in (args[0] if args else bare or "").split(",")]
             for t in targets:
                 if not t:
                     continue
@@ -203,12 +251,10 @@ def _scan_content_paths(content, *, filename=None):
         if ".." in posixpath.normpath(p).split("/"):
             raise MultiFileError(f"include path escapes project{where}: {p!r}")
 
-    for m in _BRACED_INCLUDE.finditer(content):
-        for part in m.group(1).split(","):
-            _check(part)
-    for m in _TWO_ARG_INCLUDE.finditer(content):
-        _check(m.group(1))
-        _check(m.group(2) or "")
+    for _command, args, _bare in _include_args(content, strict=True, where=where):
+        for arg in args:
+            for part in arg.split(","):
+                _check(part)
     for m in _NOBRACE_INPUT.finditer(content):
         _check(m.group(1))
     for m in _OPENIN.finditer(content):
@@ -267,9 +313,11 @@ def write_project(files, main, root):
 # Caller (app.py) returns the full ranking to the client; the client either
 # accepts the top pick or lets the user choose.
 
-_DOCUMENTCLASS = re.compile(r"(?<!\\%)\\documentclass\b(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}")
-_BEGIN_DOC = re.compile(r"\\begin\s*\{document\}")
-_END_DOC = re.compile(r"\\end\s*\{document\}")
+# Bounded, so "\\documentclass[" repeated cannot make each match run to the end.
+_DOCUMENTCLASS = re.compile(
+    r"(?<!\\%)\\documentclass\b(?:\s*+\[[^\]]{0,2048}+\])?\s*+\{([^}]{1,256}+)\}")
+_BEGIN_DOC = re.compile(r"\\begin\s*+\{document\}")
+_END_DOC = re.compile(r"\\end\s*+\{document\}")
 
 
 def rank_main_candidates(files):
