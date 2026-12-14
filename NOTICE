@@ -1,0 +1,11 @@
+latexdiff-online
+Copyright 2026 TheLaTeXLab (https://thelatexlab.com)
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The container image installs latexdiff (by Frederik Tilmann, GPL-3.0),
+Perl, bubblewrap and tini from Debian. They are run as separate programs
+and are not part of this repository's code.
+
+"TheLaTeXLab" and its logo are not licensed by the Apache License. See
+TRADEMARKS.md.
